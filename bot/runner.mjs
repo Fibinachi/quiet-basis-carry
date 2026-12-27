@@ -64,11 +64,17 @@ async function tradeTo(target, { equity, positions, state, dryRun }) {
     if (!px) { log(`no price for ${symbol}, skipping`); continue; }
     const inst = await getInstrument(symbol);
     const notional = Math.abs(deltaW) * equity;
-    const rawQty = notional / px;
-    const qty = quantizeQty(rawQty, inst.qty_increment);
-    if (!(qty > 0)) { log(`${symbol}: qty rounds to 0, skipping`); continue; }
-    if (!dryRun) await placeOrder({ clientOrderId: nextId(state), symbol, side: deltaW > 0 ? 'buy' : 'sell', qty });
-    log(`${dryRun ? 'WOULD ' : ''}${deltaW > 0 ? 'BUY ' : 'SELL'} ${qty} ${symbol} (~$${notional.toFixed(0)})`);
+    // The venue refuses any single order above 25% of equity (probed live: HTTP 422 size_cap).
+    // Send at most 22% a shot so rounding never tips over the cap.
+    const MAX_ORDER_FRAC = 0.22;
+    const shots = Math.max(1, Math.ceil(notional / (MAX_ORDER_FRAC * equity)));
+    const perQty = quantizeQty(notional / shots / px, inst.qty_increment);
+    if (!(perQty > 0)) { log(`${symbol}: qty rounds to 0, skipping`); continue; }
+    for (let k = 0; k < shots; k++) {
+      if (!dryRun) await placeOrder({ clientOrderId: nextId(state), symbol, side: deltaW > 0 ? 'buy' : 'sell', qty: perQty });
+      log(`${dryRun ? 'WOULD ' : ''}${deltaW > 0 ? 'BUY ' : 'SELL'} ${perQty} ${symbol} (shot ${k + 1}/${shots})`);
+      saveState(state);
+    }
     placed++;
     saveState(state);
   }
