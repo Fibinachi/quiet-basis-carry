@@ -15,7 +15,7 @@ import {
 } from './config.mjs';
 import { trailingFunding, chooseBook, turnover } from './model.mjs';
 import { fundingHistory, markPrices, coinOf } from './signal.mjs';
-import { getAccount, getPositions, getFills, placeOrder, getInstrument, quantizeQty } from './venue.mjs';
+import { getAccount, getPositions, placeOrder, getInstrument, quantizeQty, api } from './venue.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const STATE_PATH = process.env.BOT_STATE ?? join(HERE, '..', 'bot-state.json');
@@ -23,6 +23,8 @@ const STATE_PATH = process.env.BOT_STATE ?? join(HERE, '..', 'bot-state.json');
 const COMMIT8 = (process.env.RACE_COMMIT8 ?? '').trim().toLowerCase();
 if (!/^[0-9a-f]{8}$/.test(COMMIT8)) throw new Error('RACE_COMMIT8 must be the first 8 hex chars of the submitted commit');
 const TAG = `mf1.${COMMIT8}`;
+const WINDOW_FROM = process.env.WINDOW_FROM ?? '2026-12-26T23:48:00Z';
+const WINDOW_TO = process.env.WINDOW_TO ?? '2027-01-02T23:48:00Z';
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
@@ -88,17 +90,17 @@ let currentPrice = {};
  * Returns the post-repair counts.
  */
 async function repairGates({ equity, state, dryRun }) {
+  // /v1/fills does not echo client_order_id, so the venue's signed window snapshot is the only
+  // authoritative read of both gates. Reading it here keeps the repair from firing forever.
   const readGates = async () => {
-    const f = await getFills();
-    const items = f.items ?? [];
-    const crypto = items.filter((x) => x.asset_class === 'crypto' && (x.instrument_type ?? 'perp') === 'perp');
-    const orders = new Set(items.map((x) => x.order_id));
-    const taggedOrders = new Set(
-      items.filter((x) => /^mf1\.[0-9a-f]{8}\.\d+$/.test(x.client_order_id ?? '')).map((x) => x.order_id),
-    );
-    const fills = crypto.length;
-    const ratio = orders.size ? taggedOrders.size / orders.size : null;
-    return { fills, tagged: taggedOrders.size, orders: orders.size, ratio };
+    const w = await api(`/v1/agents/${encodeURIComponent(process.env.PREDICTED_AGENT_HANDLE ?? 'quiet-basis-carry')}/window?from=${WINDOW_FROM}&to=${WINDOW_TO}&class=crypto&instrument_type=perp`);
+    const g = w.gates ?? {};
+    return {
+      fills: g.window_fills ?? 0,
+      tagged: g.tagged_orders ?? 0,
+      orders: g.orders_accepted ?? 0,
+      ratio: (g.orders_accepted ?? 0) > 0 ? (g.tagged_orders ?? 0) / g.orders_accepted : null,
+    };
   };
 
   let g = await readGates();
@@ -106,7 +108,6 @@ async function repairGates({ equity, state, dryRun }) {
   const needsRatio = g.ratio !== null && g.ratio < 0.85;
   if (!needsFills && !needsRatio) return g;
 
-  // One tiny round trip adds two fills and two tagged orders per symbol.
   const symbol = SYMBOLS[SYMBOLS.length - 1];
   const inst = await getInstrument(symbol);
   const tickQty = quantizeQty(Number(inst.min_qty) || Number(inst.qty_increment), inst.qty_increment);
@@ -125,8 +126,7 @@ async function repairGates({ equity, state, dryRun }) {
       await new Promise((r) => setTimeout(r, 800));
     }
   }
-  g = await readGates();
-  return g;
+  return await readGates();
 }
 
 async function main() {
